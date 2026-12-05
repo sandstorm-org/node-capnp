@@ -743,10 +743,10 @@ private:
 };
 
 kj::String toKjString(v8::Local<v8::String> handle) {
-  auto buf = kj::heapArray<char>(handle->Utf8Length(v8::Isolate::GetCurrent()) + 1);
-  handle->WriteUtf8(v8::Isolate::GetCurrent(), buf.begin(), buf.size());
-  buf[buf.size() - 1] = 0;
-  return kj::String(kj::mv(buf));
+  auto isolate = v8::Isolate::GetCurrent();
+  auto result = kj::heapString(handle->Utf8LengthV2(isolate));
+  handle->WriteUtf8V2(isolate, result.begin(), result.size());
+  return result;
 }
 
 kj::String toKjString(v8::Local<v8::Value> handle) {
@@ -763,14 +763,14 @@ kj::String toKjString(v8::Local<v8::Value> handle) {
     auto jsContext = isolate->GetCurrentContext(); \
     v8::Local<v8::String> v8str = check(handle->ToString(jsContext)); \
     char* ptr; \
-    size_t len = v8str->Utf8Length(isolate); \
+    size_t len = v8str->Utf8LengthV2(isolate); \
     if (len < sizeHint) { \
       ptr = name##_buf; \
     } else { \
       name##_heap = kj::heapArray<char>(len + 1); \
       ptr = name##_heap.begin(); \
     } \
-    v8str->WriteUtf8(isolate, ptr, len); \
+    v8str->WriteUtf8V2(isolate, ptr, len); \
     ptr[len] = '\0'; \
     name = kj::StringPtr(ptr, len); \
   }
@@ -929,7 +929,8 @@ public:
     v8::Local<v8::Object> obj = check(check(getFunctionTemplate<T>()
         ->GetFunction(v8::Isolate::GetCurrent()->GetCurrentContext()))
         ->NewInstance(v8::Isolate::GetCurrent()->GetCurrentContext()));
-    obj->SetAlignedPointerInInternalField(0, new WrappedObject<T>(obj, ptr));
+    obj->SetAlignedPointerInInternalField(0, new WrappedObject<T>(obj, ptr),
+                                          v8::kEmbedderDataTypeTagDefault);
     return obj;
   }
 
@@ -944,7 +945,8 @@ public:
 
     v8::Local<v8::Object> obj(v8::Local<v8::Object>::Cast(hdl));
     if (getFunctionTemplate<T>()->HasInstance(obj)) {
-      return *reinterpret_cast<WrappedObject<T>*>(obj->GetAlignedPointerFromInternalField(0))->ptr;
+      auto wrapped = obj->GetAlignedPointerFromInternalField(0, v8::kEmbedderDataTypeTagDefault);
+      return *static_cast<WrappedObject<T>*>(wrapped)->ptr;
     } else {
       v8::Isolate* isolate = v8::Isolate::GetCurrent();
       v8::Local<v8::Value> native;
@@ -1424,8 +1426,8 @@ struct FromJsConverter {
       case capnp::schema::Type::TEXT: {
         auto str = check(js->ToString(jsContext));
         capnp::Orphan<capnp::Text> orphan = orphanage.newOrphan<capnp::Text>(
-            str->Utf8Length(isolate));
-        str->WriteUtf8(isolate, orphan.get().begin(), orphan.get().size());
+            str->Utf8LengthV2(isolate));
+        str->WriteUtf8V2(isolate, orphan.get().begin(), orphan.get().size());
         return kj::mv(orphan);
       }
       case capnp::schema::Type::DATA:
@@ -2420,13 +2422,13 @@ void send(const v8::FunctionCallbackInfo<v8::Value>& args) {
       // TODO(cleanup):  Call() demands an Object parameter but `undefined` is not an object.  So
       //   we pass an empty object.  Can we do better?
       node::MakeCallback(scope.GetIsolate(), v8::Object::New(scope.GetIsolate()),
-                         callback.get(), 1, args);
+                         callback.get(), 1, args, {0, 0});
     })).detach(kj::mvCapture(errorCallback,
           [](OwnHandle<v8::Function>&& errorCallback, kj::Exception&& exception) {
       v8::HandleScope scope(v8::Isolate::GetCurrent());
       v8::Local<v8::Value> args[1] = { toJsException(kj::mv(exception)) };
       node::MakeCallback(scope.GetIsolate(), v8::Object::New(scope.GetIsolate()),
-                         errorCallback.get(), 1, args);
+                         errorCallback.get(), 1, args, {0, 0});
     }));
 
     pipelineToJs(context, kj::mv(promise), result, args[3]);
@@ -2469,7 +2471,7 @@ public:
     auto jsMethod = check(object->Get(jsContext, newSymbol("close")));
     if (jsMethod->IsFunction()) {
       auto func = v8::Local<v8::Function>::Cast(jsMethod);
-      node::MakeCallback(scope.GetIsolate(), object.get(), func, 0, nullptr);
+      node::MakeCallback(scope.GetIsolate(), object.get(), func, 0, nullptr, {0, 0});
     }
   }
 
@@ -2496,7 +2498,7 @@ public:
     request.params = context.getParams();
 
     v8::Local<v8::Value> arg = capnpContext.wrapper.wrapCopy(kj::mv(request));
-    node::MakeCallback(scope.GetIsolate(), object.get(), func, 1, &arg);
+    node::MakeCallback(scope.GetIsolate(), object.get(), func, 1, &arg, {0, 0});
     return kj::mv(paf.promise);
   }
 

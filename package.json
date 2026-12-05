@@ -29,7 +29,7 @@
     "url": "git://github.com/kentonv/node-capnp.git"
   },
   "engines": {
-    "node": ">=10.0"
+    "node": "26.x"
   },
   "license": "MIT"
 }
