@@ -254,15 +254,13 @@ public:
 
   ~OwnedFileDescriptor() noexcept(false) {
     if (!stopped) {
-      UV_CALL(uv_poll_stop(uvPoller), uvLoop);
+      int result = uv_poll_stop(uvPoller);
+      KJ_DTOR_ASSERT(result == 0, uv_strerror(result));
     }
 
     // Don't use KJ_SYSCALL() here because close() should not be repeated on EINTR.
     if ((flags & kj::LowLevelAsyncIoProvider::TAKE_OWNERSHIP) && close(fd) < 0) {
-      KJ_FAIL_SYSCALL("close", errno, fd) {
-        // Recoverable exceptions are safe in destructors.
-        break;
-      }
+      KJ_DTOR_FAIL_SYSCALL("close", errno, fd);
     }
   }
 
@@ -360,39 +358,23 @@ public:
       : OwnedFileDescriptor(loop, fd, flags) {}
   virtual ~UvIoStream() noexcept(false) {}
 
-  kj::Promise<size_t> read(void* buffer, size_t minBytes, size_t maxBytes) override {
-    return tryReadInternal(buffer, minBytes, maxBytes, 0).then([=](size_t result) {
-      KJ_REQUIRE(result >= minBytes, "Premature EOF") {
-        // Pretend we read zeros from the input.
-        memset(reinterpret_cast<byte*>(buffer) + result, 0, minBytes - result);
-        return minBytes;
-      }
-      return result;
-    });
-  }
-
   kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
     return tryReadInternal(buffer, minBytes, maxBytes, 0);
   }
 
-  kj::Promise<void> write(const void* buffer, size_t size) override {
+  kj::Promise<void> write(kj::ArrayPtr<const byte> bytes) override {
     ssize_t writeResult;
-    KJ_NONBLOCKING_SYSCALL(writeResult = ::write(fd, buffer, size)) {
-      return kj::READY_NOW;
-    }
+    KJ_NONBLOCKING_SYSCALL(writeResult = ::write(fd, bytes.begin(), bytes.size()));
 
     // A negative result means EAGAIN, which we can treat the same as having written zero bytes.
     size_t n = writeResult < 0 ? 0 : writeResult;
 
-    if (n == size) {
+    if (n == bytes.size()) {
       return kj::READY_NOW;
-    } else {
-      buffer = reinterpret_cast<const byte*>(buffer) + n;
-      size -= n;
     }
 
-    return onWritable().then([=]() {
-      return write(buffer, size);
+    return onWritable().then([this, rest = bytes.slice(n)]() {
+      return write(rest);
     });
   }
 
@@ -425,9 +407,7 @@ private:
     // be included in the final return value.
 
     ssize_t n;
-    KJ_NONBLOCKING_SYSCALL(n = ::read(fd, buffer, maxBytes)) {
-      return alreadyRead;
-    }
+    KJ_NONBLOCKING_SYSCALL(n = ::read(fd, buffer, maxBytes));
 
     if (n < 0) {
       // Read would block.
@@ -471,19 +451,7 @@ private:
     }
 
     ssize_t writeResult;
-    KJ_NONBLOCKING_SYSCALL(writeResult = ::writev(fd, iov.begin(), iov.size())) {
-      // Error.
-
-      // We can't "return kj::READY_NOW;" inside this block because it causes a memory leak due to
-      // a bug that exists in both Clang and GCC:
-      //   http://gcc.gnu.org/bugzilla/show_bug.cgi?id=33799
-      //   http://llvm.org/bugs/show_bug.cgi?id=12286
-      goto error;
-    }
-    if (false) {
-    error:
-      return kj::READY_NOW;
-    }
+    KJ_NONBLOCKING_SYSCALL(writeResult = ::writev(fd, iov.begin(), iov.size()));
 
     // A negative result means EAGAIN, which we can treat the same as having written zero bytes.
     size_t n = writeResult < 0 ? 0 : writeResult;
@@ -606,8 +574,7 @@ public:
           // Fine.
           break;
         } else if (error != EINTR) {
-          KJ_FAIL_SYSCALL("connect()", error) { break; }
-          return kj::Own<kj::AsyncIoStream>();
+          KJ_FAIL_SYSCALL("connect()", error);
         }
       } else {
         // no error
@@ -617,16 +584,15 @@ public:
 
     auto result = kj::heap<UvIoStream>(eventPort.getUvLoop(), fd, flags);
     auto connected = result->onWritable();
-    return connected.then(kj::mvCapture(result,
-        [fd](kj::Own<kj::AsyncIoStream>&& stream) {
-          int err;
-          socklen_t errlen = sizeof(err);
-          KJ_SYSCALL(getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &errlen));
-          if (err != 0) {
-            KJ_FAIL_SYSCALL("connect()", err) { break; }
-          }
-          return kj::mv(stream);
-        }));
+    return connected.then([fd, stream = kj::mv(result)]() mutable -> kj::Own<kj::AsyncIoStream> {
+      int err;
+      socklen_t errlen = sizeof(err);
+      KJ_SYSCALL(getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &errlen));
+      if (err != 0) {
+        KJ_FAIL_SYSCALL("connect()", err);
+      }
+      return kj::mv(stream);
+    });
   }
 
 #if CAPNP_VERSION < 7000
@@ -1941,7 +1907,7 @@ void fromBytes(const v8::FunctionCallbackInfo<v8::Value>& args) {
         auto words = kj::heapArray<capnp::word>(capnp::computeUnpackedSizeInWords(bytes));
         kj::ArrayInputStream input(bytes);
         capnp::_::PackedInputStream unpacker(input);
-        unpacker.read(words.asBytes().begin(), words.asBytes().size());
+        unpacker.read(words.asBytes());
         wrapper = context.wrapper.wrap(new FlatStructReader(words, schema.asStruct()));
         bufferHandle = context.wrapper.wrapCopy(kj::mv(words));
       } else {
@@ -2007,7 +1973,7 @@ void toBytes(const v8::FunctionCallbackInfo<v8::Value>& args) {
       if (packed) {
         kj::VectorOutputStream output;
         capnp::_::PackedOutputStream packer(output);
-        packer.write(words.asBytes().begin(), words.asBytes().size());
+        packer.write(words.asBytes());
         return wrapBuffer(kj::heapArray(output.getArray()));
       } else {
         return wrapBuffer(kj::mv(words));
@@ -2035,20 +2001,9 @@ public:
         network(*stream, capnp::rpc::twoparty::Side::CLIENT),
         rpcSystem(network, bootstrap) {}
 
-  capnp::Capability::Client import(kj::StringPtr ref) {
-    capnp::MallocMessageBuilder builder;
-    auto hostIdOrphan = builder.getOrphanage().newOrphan<capnp::rpc::twoparty::SturdyRefHostId>();
-    auto hostId = hostIdOrphan.get();
-    hostId.setSide(capnp::rpc::twoparty::Side::SERVER);
-    auto objectId = builder.getRoot<capnp::AnyPointer>();
-    objectId.setAs<capnp::Text>(ref);
-
-    return rpcSystem.restore(hostId, objectId);
-  }
-
   capnp::Capability::Client importDefault() {
     capnp::MallocMessageBuilder builder;
-    auto hostId = builder.initRoot<capnp::rpc::twoparty::SturdyRefHostId>();
+    auto hostId = builder.initRoot<capnp::rpc::twoparty::VatId>();
     hostId.setSide(capnp::rpc::twoparty::Side::SERVER);
 
     return rpcSystem.bootstrap(hostId);
@@ -2065,7 +2020,7 @@ public:
 private:
   kj::Own<kj::AsyncIoStream> stream;
   capnp::TwoPartyVatNetwork network;
-  capnp::RpcSystem<capnp::rpc::twoparty::SturdyRefHostId> rpcSystem;
+  capnp::RpcSystem<capnp::rpc::twoparty::VatId> rpcSystem;
 };
 
 struct ConnectionWrapper {
@@ -2088,11 +2043,9 @@ void connect(const v8::FunctionCallbackInfo<v8::Value>& args) {
     auto promise = context.aiop->getNetwork().parseAddress(address)
         .then([](kj::Own<kj::NetworkAddress>&& addr) {
       return addr->connect();
-    }).then(kj::mvCapture(kj::mv(bootstrap),
-        [](kj::Maybe<capnp::Capability::Client>&& bootstrap,
-           kj::Own<kj::AsyncIoStream>&& stream) {
+    }).then([bootstrap = kj::mv(bootstrap)](kj::Own<kj::AsyncIoStream>&& stream) mutable {
       return kj::refcounted<RpcConnection>(kj::mv(stream), bootstrap);
-    }));
+    });
 
     return context.wrapper.wrapCopy(ConnectionWrapper { promise.fork() });
   });
@@ -2174,23 +2127,21 @@ void disconnect(const v8::FunctionCallbackInfo<v8::Value>& args) {
 void restore(const v8::FunctionCallbackInfo<v8::Value>& args) {
   // restore(connection, objectId, schema) -> cap
   //
-  // Restore a SturdyRef from the other end of a two-party connection.  objectId may be a string,
-  // reader, or builder.
+  // Cap'n Proto v2 only supports restoring the bootstrap capability.
 
   KJV8_UNWRAP(CapnpContext, context, args.Data());
   KJV8_UNWRAP(ConnectionWrapper, connectionWrapper, args[0]);
-  bool isNullRef = args[1]->IsNull();
-  auto ref = toKjString(args[1]);  // TODO(soon):  Allow struct reader.
   KJV8_UNWRAP(capnp::Schema, schema, args[2]);
 
   liftKj(args, [&]() -> v8::Local<v8::Value> {
     KJ_REQUIRE(schema.getProto().isInterface(),
         "not an interface type", schema.getProto().getDisplayName());
 
+    KJ_REQUIRE(args[1]->IsNull(), "Named sturdy references are no longer supported");
     capnp::Capability::Client client = connectionWrapper.promise.addBranch()
-        .then(kj::mvCapture(ref,[isNullRef](kj::String&& ref, kj::Own<RpcConnection>&& connection) {
-      return isNullRef ? connection->importDefault() : connection->import(ref);
-    }));
+        .then([](kj::Own<RpcConnection>&& connection) {
+      return connection->importDefault();
+    });
 
     return context.wrapper.wrapCopy(client.castAs<capnp::DynamicCapability>(schema.asInterface()));
   });
@@ -2412,9 +2363,8 @@ void send(const v8::FunctionCallbackInfo<v8::Value>& args) {
     // reference because if the context is destroyed, the event loop will stop running.
     promise.exclusiveJoin(kj::mv(cancelerPaf.promise))
         .attach(kj::mv(canceler))  // Prevent cancellation from GC.
-        .then(kj::mvCapture(callback,
-          [&context](OwnHandle<v8::Function>&& callback,
-                     capnp::Response<capnp::DynamicStruct>&& response) {
+        .then([&context, callback = kj::mv(callback)](
+            capnp::Response<capnp::DynamicStruct>&& response) mutable {
       v8::HandleScope scope(v8::Isolate::GetCurrent());
       v8::Local<v8::Value> args[1] = {
         context.wrapper.wrapCopy(ClientResponse { kj::mv(response) })
@@ -2423,13 +2373,12 @@ void send(const v8::FunctionCallbackInfo<v8::Value>& args) {
       //   we pass an empty object.  Can we do better?
       node::MakeCallback(scope.GetIsolate(), v8::Object::New(scope.GetIsolate()),
                          callback.get(), 1, args, {0, 0});
-    })).detach(kj::mvCapture(errorCallback,
-          [](OwnHandle<v8::Function>&& errorCallback, kj::Exception&& exception) {
+    }).detach([errorCallback = kj::mv(errorCallback)](kj::Exception&& exception) mutable {
       v8::HandleScope scope(v8::Isolate::GetCurrent());
       v8::Local<v8::Value> args[1] = { toJsException(kj::mv(exception)) };
       node::MakeCallback(scope.GetIsolate(), v8::Object::New(scope.GetIsolate()),
                          errorCallback.get(), 1, args, {0, 0});
-    }));
+    });
 
     pipelineToJs(context, kj::mv(promise), result, args[3]);
     return result;
@@ -2485,7 +2434,7 @@ public:
 
     if (!jsMethod->IsFunction()) {
       auto name = method.getProto().getName();
-      KJ_FAIL_ASSERT("Method not implemented.", name) { break; }
+      KJ_FAIL_ASSERT("Method not implemented.", name);
       return kj::READY_NOW;
     }
     auto func = v8::Local<v8::Function>::Cast(jsMethod);
@@ -2895,7 +2844,7 @@ void crashHandler(int signo, siginfo_t* info, void* context) {
   auto message = kj::str("*** Received signal #", signo, ": ", strsignal(signo),
                          "\nstack: ", stringifyStackTraceAddresses(trace), '\n');
 
-  kj::FdOutputStream(STDERR_FILENO).write(message.begin(), message.size());
+  kj::FdOutputStream(STDERR_FILENO).write(message.asBytes());
   _exit(1);
 }
 

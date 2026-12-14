@@ -38,20 +38,12 @@ in the future.
 
 ## Installation
 
-### From NPM
-
-    npm install capnp
-
-Note that the C++ part of the module is built during the install process.  Thus,
-you must have development headers for Cap'n Proto and Node.js installed, along
-with the `node-gyp` tool and a GCC new enough for Cap'n Proto (at least 4.7).
-On Debian/Ubuntu, you can install these like so:
-
-    sudo apt-get install nodejs-dev nodejs-legacy libcapnp-dev g++
+This branch requires Node.js 26, Cap'n Proto v2 development headers and
+libraries, a C++23 compiler, and `node-gyp`.
 
 ### From source
 
-    git clone git://github.com/capnproto/node-capnp.git
+    git clone -b capnproto-v2 https://github.com/sandstorm-org/node-capnp.git
     cd node-capnp
     npm install
 
@@ -105,8 +97,8 @@ we copied.)
     // connect() accepts the same address string format as kj::Network.
     var conn = capnp.connect("localhost:1234");
 
-    // restore() is like EzRpc::importCap()
-    var cap = conn.restore("exportName", foo.MyInterface);
+    // Pass null to get the server's bootstrap capability.
+    var cap = conn.restore(null, foo.MyInterface);
 
 ### Making an RPC call
     

@@ -34,7 +34,7 @@ declare module Capnp {
   }
 
   abstract class Connection {
-    restore<Server, Client>(exportName: string, type: InterfaceSchema<Server, Client>): Client;
+    restore<Server, Client>(objectId: null, type: InterfaceSchema<Server, Client>): Client;
     close(): void;
   }
 
